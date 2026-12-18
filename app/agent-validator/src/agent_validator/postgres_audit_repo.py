@@ -1,6 +1,7 @@
 # src/agent_validator/postgres_audit_repo.py
 import json
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from psycopg import AsyncConnection
 from psycopg.errors import UniqueViolation
@@ -8,29 +9,45 @@ from psycopg.errors import UniqueViolation
 from .api.exceptions import AuditChainConflictError, AuditPersistenceError
 from .audit_chain import lock_key_for_chain, seal_audit_log
 from .schemas.audit_models import ValidationAuditLog
+from .schemas.enums import HashAlgorithm
+
+
+class AuditChainReader(Protocol):
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]: ...
+
+    async def get_previous_hash_before_seq(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+    ) -> str | None: ...
+
+
+def _parse_payload_json(raw_payload: Any) -> dict[str, Any]:
+    if isinstance(raw_payload, dict):
+        return raw_payload
+    if isinstance(raw_payload, str):
+        parsed = json.loads(raw_payload)
+        if isinstance(parsed, dict):
+            return parsed
+    msg = "Stored payload_json must decode to a JSON object"
+    raise ValueError(msg)
 
 
 @dataclass(slots=True)
 class PostgresAuditRepository:
     conn: AsyncConnection
     chain_key: str = "global"
-
-    async def get_latest_hash(self) -> str | None:
-        async with self.conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT record_hash
-                FROM validation_audit_logs
-                WHERE chain_key = %s
-                ORDER BY seq_no DESC
-                LIMIT 1
-                """,
-                (self.chain_key,),
-            )
-            row = await cur.fetchone()
-            return str(row[0]) if row else None
+    hash_algorithm: HashAlgorithm = HashAlgorithm.SHA_256
 
     async def append(self, log: ValidationAuditLog) -> ValidationAuditLog:
+        """Seal log with latest chain hash under a transaction advisory lock and insert."""
         lock_id = lock_key_for_chain(self.chain_key)
         try:
             async with self.conn.transaction():
@@ -51,8 +68,15 @@ class PostgresAuditRepository:
                     next_seq = (int(last_row[0]) + 1) if last_row else 1
                     prev_hash = str(last_row[1]) if last_row else None
 
-                    sealed_log = seal_audit_log(log, previous_audit_hash=prev_hash)
-                    payload_str = json.dumps(sealed_log.model_dump(mode="json"), ensure_ascii=False)
+                    sealed_log = seal_audit_log(
+                        log,
+                        previous_audit_hash=prev_hash,
+                        algorithm=self.hash_algorithm,
+                    )
+                    payload_str = json.dumps(
+                        sealed_log.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    )
 
                     await cur.execute(
                         """
@@ -99,18 +123,6 @@ class PostgresAuditRepository:
                 "Failed to append immutable audit record to PostgreSQL."
             ) from exc
 
-# src/agent_validator/postgres_audit_repo.py (addition)
-from typing import Any
-
-
-class AuditChainReader(Protocol):
-    async def list_chain_records(
-        self,
-        *,
-        chain_key: str = "global",
-        from_seq: int = 1,
-        limit: int = 1000,
-    ) -> list[dict[str, Any]]: ...
     async def list_chain_records(
         self,
         *,
@@ -118,6 +130,7 @@ class AuditChainReader(Protocol):
         from_seq: int = 1,
         limit: int = 1000,
     ) -> list[dict[str, Any]]:
+        """Fetch persisted audit payload JSON objects in ascending sequence order."""
         effective_chain = chain_key or self.chain_key
         try:
             async with self.conn.cursor() as cur:
@@ -133,14 +146,39 @@ class AuditChainReader(Protocol):
                     (effective_chain, from_seq, limit),
                 )
                 rows = await cur.fetchall()
-                records: list[dict[str, Any]] = []
-                for (payload_json,) in rows:
-                    if isinstance(payload_json, str):
-                        records.append(json.loads(payload_json))
-                    elif isinstance(payload_json, dict):
-                        records.append(payload_json)
-                return records
+                return [_parse_payload_json(row[0]) for row in rows]
         except Exception as exc:
             raise AuditPersistenceError(
                 "Failed to load audit log records from PostgreSQL for chain verification."
+            ) from exc
+
+    async def get_previous_hash_before_seq(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+    ) -> str | None:
+        """Return record_hash immediately preceding from_seq, or None if from_seq <= 1."""
+        if from_seq <= 1:
+            return None
+
+        effective_chain = chain_key or self.chain_key
+        try:
+            async with self.conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT record_hash
+                    FROM validation_audit_logs
+                    WHERE chain_key = %s
+                      AND seq_no < %s
+                    ORDER BY seq_no DESC
+                    LIMIT 1
+                    """,
+                    (effective_chain, from_seq),
+                )
+                row = await cur.fetchone()
+                return str(row[0]) if row else None
+        except Exception as exc:
+            raise AuditPersistenceError(
+                "Failed to fetch predecessor audit hash from PostgreSQL."
             ) from exc
