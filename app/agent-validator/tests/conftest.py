@@ -68,3 +68,44 @@ async def test_context() -> AsyncIterator[tuple[AsyncClient, InMemoryAuditReposi
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client, repo, evaluator
 
+# tests/conftest.py (additions to InMemoryAuditRepository)
+from typing import Any
+
+
+@dataclass
+class InMemoryAuditRepository:
+    records: list[ValidationAuditLog] = field(default_factory=list)
+    stored_payloads: list[dict[str, Any]] = field(default_factory=list)
+
+    async def append(self, log: ValidationAuditLog) -> ValidationAuditLog:
+        prev_hash = self.records[-1].integrity.record_hash if self.records else None
+        sealed = seal_audit_log(log, previous_audit_hash=prev_hash)
+        self.records.append(sealed)
+        self.stored_payloads.append(sealed.model_dump(mode="json"))
+        return sealed
+
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        _ = chain_key
+        start_idx = max(from_seq - 1, 0)
+        return [dict(item) for item in self.stored_payloads[start_idx : start_idx + limit]]
+
+    async def get_previous_hash_before_seq(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+    ) -> str | None:
+        _ = chain_key
+        if from_seq <= 1:
+            return None
+        prev_idx = from_seq - 2
+        if prev_idx < 0 or prev_idx >= len(self.stored_payloads):
+            return None
+        integrity = self.stored_payloads[prev_idx].get("integrity", {})
+        return integrity.get("record_hash")
