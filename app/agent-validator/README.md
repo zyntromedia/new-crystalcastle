@@ -1079,3 +1079,157 @@ class PostgresAuditRepository:
  * อย่า UPDATE แถวเดิมหลังจาก insert: หากมี ReviewerInfo เพิ่มเข้ามาภายหลัง (เช่น human compliance review อนุมัติหรือแก้ไข) ให้เขียนเป็น เหตุการณ์ใหม่ (audit_id ใหม่ที่อ้างอิง request_id หรือ supersedes_audit_id) แทนการ UPDATE แถวเดิม เพื่อรักษาความหมายของ append-only log และไม่ให้ record_hash เปลี่ยนย้อนหลัง
  * ระวังจุดที่ CrossRegionValidatorEngine.validate() คำนวณ hash ก่อน repo.append(): หาก repo.append() เป็นผู้กำหนด previous_audit_hash ภายใต้ advisory lock ควรใช้ค่า sealed_log ที่ append() คืนกลับมาเป็นผลลัพธ์สุดท้าย เพื่อให้ record_hash และ previous_audit_hash ตรงกับที่บันทึกลง PostgreSQL 100%
  * แยก chain_key ให้เหมาะกับ throughput: การ lock แบบ global จะ serialize ทุกคำขอในระบบเดียว หากมีปริมาณสูงข้ามหลาย tenant หรือภูมิภาค สามารถกำหนด chain_key เช่น f"{tenant_id}:{jurisdiction}" เพื่อให้แต่ละ chain ขยายตัวแยกกันได้โดยไม่แย่ง lock กันเกินจำเป็น
+ด้านล่างคือการออกแบบ GET Endpoint สำหรับตรวจสอบความถูกต้องของ Hash Chain (GET /api/v1/validations/audit-chain/verify) และ Query/Reader Protocol (AuditChainReader) ที่ดึง record ตามลำดับ seq_no ของ chain_key จาก PostgreSQL (validation_audit_logs) แล้วรัน verify_persisted_chain() เพื่อคืนผลลัพธ์การตรวจสอบแบบชัดเจน พร้อมรองรับ error handling แบบ RFC 7807
+1. โครงสร้างไฟล์เพิ่มเติม
+src/agent_validator/
+├── audit_chain.py          # มี verify_persisted_chain() และ ChainVerificationResult อยู่แล้ว
+├── postgres_audit_repo.py  # เพิ่มเมธอด list_chain_records() สำหรับดึงแถวเรียงตาม seq_no
+└── api/
+    ├── dependencies.py     # เพิ่ม get_audit_chain_reader()
+    └── router.py           # เพิ่ม GET /api/v1/validations/audit-chain/verify
+
+2. เมธอดดึง Chain Records ใน PostgresAuditRepository (postgres_audit_repo.py)
+ดึง payload_json เรียงตาม seq_no ASC ตาม chain_key (และรองรับจำกัดจำนวนสูงสุด limit เพื่อไม่ให้โหลดข้อมูลก้อนใหญ่เกินไปในคำขอเดียว)
+# src/agent_validator/postgres_audit_repo.py (addition)
+from typing import Any
+
+
+class AuditChainReader(Protocol):
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str = "global",
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]: ...
+
+เพิ่มเมธอด list_chain_records ลงใน PostgresAuditRepository:
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        effective_chain = chain_key or self.chain_key
+        try:
+            async with self.conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT payload_json
+                    FROM validation_audit_logs
+                    WHERE chain_key = %s
+                      AND seq_no >= %s
+                    ORDER BY seq_no ASC
+                    LIMIT %s
+                    """,
+                    (effective_chain, from_seq, limit),
+                )
+                rows = await cur.fetchall()
+                records: list[dict[str, Any]] = []
+                for (payload_json,) in rows:
+                    if isinstance(payload_json, str):
+                        records.append(json.loads(payload_json))
+                    elif isinstance(payload_json, dict):
+                        records.append(payload_json)
+                return records
+        except Exception as exc:
+            raise AuditPersistenceError(
+                "Failed to load audit log records from PostgreSQL for chain verification."
+            ) from exc
+
+3. Response Schema และ Dependency (api/dependencies.py & api/router.py)
+สร้าง ChainVerificationResponse สำหรับคืนสถานะ is_valid, chain_key, from_seq, checked_count, และ errors (หากตรวจพบความผิดปกติหรือการแก้ไขย้อนหลัง)
+เพิ่ม get_audit_chain_reader ใน api/dependencies.py:
+# src/agent_validator/api/dependencies.py (addition)
+from ..postgres_audit_repo import AuditChainReader
+
+
+def get_audit_chain_reader(request: Request) -> AuditChainReader:
+    reader = getattr(request.app.state, "audit_chain_reader", None)
+    if reader is None:
+        reader = getattr(request.app.state, "audit_repository", None)
+    if reader is None or not hasattr(reader, "list_chain_records"):
+        raise ValidatorDomainError(
+            detail="AuditChainReader is not initialized on application state.",
+            title="Service Misconfigured",
+            status_code=503,
+            error_code="AUDIT_CHAIN_READER_UNINITIALIZED",
+        )
+    return reader
+
+เพิ่ม GET /api/v1/validations/audit-chain/verify ใน api/router.py:
+# src/agent_validator/api/router.py (addition)
+from fastapi import Query
+from pydantic import BaseModel, Field
+
+from ..audit_chain import ChainVerificationResult
+from ..postgres_audit_repo import AuditChainReader
+from .dependencies import get_audit_chain_reader
+
+
+class ChainVerificationResponse(BaseModel):
+    chain_key: str
+    from_seq: int
+    checked_count: int
+    is_valid: bool
+    errors: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def from_result(
+        cls,
+        *,
+        chain_key: str,
+        from_seq: int,
+        result: ChainVerificationResult,
+    ) -> "ChainVerificationResponse":
+        return cls(
+            chain_key=chain_key,
+            from_seq=from_seq,
+            checked_count=result.checked_count,
+            is_valid=result.is_valid,
+            errors=result.errors,
+        )
+
+
+@router.get(
+    "/audit-chain/verify",
+    response_model=ChainVerificationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify audit log SHA-256 hash chain",
+    description=(
+        "Fetches persisted audit records in sequence order for a chain_key and verifies "
+        "per-record digests and previous_audit_hash linkage."
+    ),
+    responses={
+        422: {"description": "Invalid query parameters"},
+        503: {"description": "Audit store unavailable"},
+    },
+)
+async def verify_audit_chain(
+    response: Response,
+    reader: Annotated[AuditChainReader, Depends(get_audit_chain_reader)],
+    chain_key: Annotated[str, Query(min_length=1, max_length=128)] = "global",
+    from_seq: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+) -> ChainVerificationResponse:
+    from ..audit_chain import verify_persisted_chain
+
+    records = await reader.list_chain_records(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        limit=limit,
+    )
+    result = verify_persisted_chain(records)
+    out = ChainVerificationResponse.from_result(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        result=result,
+    )
+    response.headers["X-Audit-Chain-Valid"] = "true" if out.is_valid else "false"
+    response.headers["X-Audit-Chain-Checked"] = str(out.checked_count)
+    return out
+
+4. ข้อควรระวังเมื่อตรวจสอบบางช่วง (from_seq > 1)
+ * หากเรียก verify_persisted_chain(records) โดยเริ่มจาก from_seq > 1 (เช่น เริ่มที่ record ลำดับที่ 2) verify_persisted_chain() จะคาดหวังให้ records[0].previous_audit_hash == None ตามตรรกะของจุดเริ่มต้น chain — ดังนั้นหากต้องการตรวจเฉพาะช่วงกลาง chain ควรดึง record ก่อนหน้า (seq_no = from_seq - 1) มาเป็น baseline hash ของ records[0] ก่อนเปรียบเทียบ
+
