@@ -11,19 +11,21 @@ from agent_validator.engine import CrossRegionValidatorEngine
 from agent_validator.schemas.audit_models import DomainCheckResult, ValidationAuditLog
 from agent_validator.schemas.enums import CheckStatus, ValidationDomain
 from agent_validator.schemas.input_models import ValidationInput
+from agent_validator.audit_chain import seal_audit_log
+from agent_validator.schemas.audit_models import ValidationAuditLog
+
 
 
 @dataclass
 class InMemoryAuditRepository:
     records: list[ValidationAuditLog] = field(default_factory=list)
 
-    async def get_latest_hash(self) -> str | None:
-        if not self.records:
-            return None
-        return self.records[-1].integrity.record_hash
+    async def append(self, log: ValidationAuditLog) -> ValidationAuditLog:
+        prev_hash = self.records[-1].integrity.record_hash if self.records else None
+        sealed = seal_audit_log(log, previous_audit_hash=prev_hash)
+        self.records.append(sealed)
+        return sealed
 
-    async def append(self, log: ValidationAuditLog) -> None:
-        self.records.append(log)
 
 
 @dataclass
@@ -65,17 +67,4 @@ async def test_context() -> AsyncIterator[tuple[AsyncClient, InMemoryAuditReposi
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client, repo, evaluator
-# tests/conftest.py (excerpt)
-from agent_validator.audit_chain import seal_audit_log
-from agent_validator.schemas.audit_models import ValidationAuditLog
 
-
-@dataclass
-class InMemoryAuditRepository:
-    records: list[ValidationAuditLog] = field(default_factory=list)
-
-    async def append(self, log: ValidationAuditLog) -> ValidationAuditLog:
-        prev_hash = self.records[-1].integrity.record_hash if self.records else None
-        sealed = seal_audit_log(log, previous_audit_hash=prev_hash)
-        self.records.append(sealed)
-        return sealed
