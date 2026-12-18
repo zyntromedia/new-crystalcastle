@@ -1,0 +1,7 @@
+from agent_validator.engine import CrossRegionValidatorEngine
+from agent_validator.evaluator import CompositeDomainCheckEvaluator
+from agent_validator.postgres_audit_repo import PostgresAuditRepository
+
+evaluator = CompositeDomainCheckEvaluator()
+repo = PostgresAuditRepository(conn=pg_conn, chain_key="global")
+engine = CrossRegionValidatorEngine(evaluator=evaluator, audit_repo=repo)
