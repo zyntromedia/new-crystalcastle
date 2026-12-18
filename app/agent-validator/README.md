@@ -576,4 +576,263 @@ class CrossRegionValidatorEngine:
                     return candidate
         return payload.candidate_outputs[0]
 
+ด้านล่างคือ FastAPI Router (router.py) และโมดูล Dependency Injection / Error Handling (dependencies.py, exceptions.py) ที่ต่อยอดจาก agent_validator (ValidationInput, ValidationAuditLog, CrossRegionValidatorEngine, และ AuditRepository) โดยรองรับ:
+ * POST /api/v1/validations — รับ ValidationInput, รัน CrossRegionValidatorEngine.validate(), คืน HTTP 200 OK พร้อม ValidationAuditLog และแนบ header X-Audit-Id / X-Validation-Decision
+ * RFC 7807 Problem Details (application/problem+json) — จัดการข้อผิดพลาดแบบมาตรฐานเมื่อเกิดความขัดแย้งของ audit hash chain, error จาก evaluator/แหล่งอ้างอิง หรือความล้มเหลวของระบบบันทึก audit โดยไม่เปิดเผย internal stack trace
+1. โครงสร้างไฟล์เพิ่มเติมใน src/agent_validator/api/
+src/agent_validator/
+└── api/
+    ├── __init__.py
+    ├── exceptions.py     # Domain exceptions + RFC 7807 exception handlers
+    ├── dependencies.py   # DI providers สำหรับ engine และ audit_repo
+    └── router.py         # FastAPI APIRouter และ endpoint /validations
+
+2. Exception Types & RFC 7807 Handlers (api/exceptions.py)
+แยกข้อผิดพลาดเชิงโดเมนออกจากข้อผิดพลาดของระบบเพื่อให้ caller และระบบ monitoring แยกแยะได้ชัดเจน และใช้ RequestValidationError ของ FastAPI สำหรับ schema validation (422 Unprocessable Entity)
+# src/agent_validator/api/exceptions.py
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+
+class ValidatorDomainError(Exception):
+    """Base error for validation orchestration failures."""
+
+    def __init__(
+        self,
+        *,
+        detail: str,
+        title: str = "Validation Error",
+        status_code: int = 422,
+        error_code: str = "VALIDATOR_ERROR",
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.title = title
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+class AuditChainConflictError(ValidatorDomainError):
+    """Raised when audit log hash chaining or persistence encounters a conflict."""
+
+    def __init__(self, detail: str = "Audit log chain integrity conflict") -> None:
+        super().__init__(
+            detail=detail,
+            title="Audit Chain Conflict",
+            status_code=409,
+            error_code="AUDIT_CHAIN_CONFLICT",
+        )
+
+
+class UpstreamEvaluatorError(ValidatorDomainError):
+    """Raised when domain evaluation or authoritative source lookup fails."""
+
+    def __init__(self, detail: str = "Upstream evaluation engine unavailable") -> None:
+        super().__init__(
+            detail=detail,
+            title="Upstream Evaluator Error",
+            status_code=502,
+            error_code="UPSTREAM_EVALUATOR_ERROR",
+        )
+
+
+class AuditPersistenceError(ValidatorDomainError):
+    """Raised when persisting the immutable audit record fails."""
+
+    def __init__(self, detail: str = "Failed to persist validation audit log") -> None:
+        super().__init__(
+            detail=detail,
+            title="Audit Persistence Error",
+            status_code=503,
+            error_code="AUDIT_PERSISTENCE_ERROR",
+        )
+
+
+def _problem_response(
+    *,
+    request: Request,
+    status_code: int,
+    title: str,
+    detail: str,
+    error_code: str,
+    extra: dict[str, object] | None = None,
+) -> JSONResponse:
+    body: dict[str, object] = {
+        "type": f"https://schemas.agent-validator.local/errors/{error_code.lower()}",
+        "title": title,
+        "status": status_code,
+        "detail": detail,
+        "instance": str(request.url.path),
+        "code": error_code,
+    }
+    if extra:
+        body.update(extra)
+    return JSONResponse(
+        status_code=status_code,
+        content=body,
+        media_type="application/problem+json",
+    )
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ValidatorDomainError)
+    async def handle_validator_domain_error(
+        request: Request, exc: ValidatorDomainError
+    ) -> JSONResponse:
+        return _problem_response(
+            request=request,
+            status_code=exc.status_code,
+            title=exc.title,
+            detail=exc.detail,
+            error_code=exc.error_code,
+        )
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        # Log exc via structured logger in production; avoid leaking internal details.
+        _ = exc
+        return _problem_response(
+            request=request,
+            status_code=500,
+            title="Internal Server Error",
+            detail="An unexpected error occurred while processing the validation request.",
+            error_code="INTERNAL_SERVER_ERROR",
+        )
+
+3. Dependency Providers (api/dependencies.py)
+ดึง CrossRegionValidatorEngine และ AuditRepository จาก request.app.state เพื่อให้ตั้งค่าใน app lifespan ได้สะดวกและ override ใน pytest (app.dependency_overrides) ได้ง่าย
+# src/agent_validator/api/dependencies.py
+from fastapi import Request
+
+from ..audit import AuditRepository
+from ..engine import CrossRegionValidatorEngine
+from .exceptions import ValidatorDomainError
+
+
+def get_validator_engine(request: Request) -> CrossRegionValidatorEngine:
+    engine = getattr(request.app.state, "validator_engine", None)
+    if engine is None:
+        raise ValidatorDomainError(
+            detail="CrossRegionValidatorEngine is not initialized on application state.",
+            title="Service Misconfigured",
+            status_code=503,
+            error_code="ENGINE_UNINITIALIZED",
+        )
+    return engine
+
+
+def get_audit_repository(request: Request) -> AuditRepository:
+    repo = getattr(request.app.state, "audit_repository", None)
+    if repo is None:
+        raise ValidatorDomainError(
+            detail="AuditRepository is not initialized on application state.",
+            title="Service Misconfigured",
+            status_code=503,
+            error_code="AUDIT_REPO_UNINITIALIZED",
+        )
+    return repo
+
+4. FastAPI Router & Endpoint (api/router.py)
+รองรับการส่ง X-Request-ID / X-Correlation-ID ผ่าน header หากไม่ได้ระบุใน body (หรือให้ body เป็นค่าหลักเมื่อมี) และดักจับ error จาก evaluator และ audit_repo เพื่อแปลงเป็น domain error ที่เหมาะสม
+# src/agent_validator/api/router.py
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Response, status
+
+from ..engine import CrossRegionValidatorEngine
+from ..schemas.audit_models import ValidationAuditLog
+from ..schemas.input_models import ValidationInput
+from .dependencies import get_validator_engine
+from .exceptions import AuditPersistenceError, UpstreamEvaluatorError, ValidatorDomainError
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/validations", tags=["Cross-Region Validation"])
+
+
+@router.post(
+    "",
+    response_model=ValidationAuditLog,
+    status_code=status.HTTP_200_OK,
+    summary="Validate candidate outputs across regions",
+    description=(
+        "Compares candidate outputs across two or more regions for factual consistency, "
+        "localization, cultural norms, and regulatory compliance, returning an immutable "
+        "ValidationAuditLog."
+    ),
+    responses={
+        409: {"description": "Audit hash chain conflict"},
+        422: {"description": "Schema validation error"},
+        502: {"description": "Upstream evaluator failure"},
+        503: {"description": "Audit persistence or service unavailable"},
+    },
+)
+async def create_validation(
+    payload: ValidationInput,
+    response: Response,
+    engine: Annotated[CrossRegionValidatorEngine, Depends(get_validator_engine)],
+    x_correlation_id: Annotated[str | None, Header(alias="X-Correlation-ID")] = None,
+) -> ValidationAuditLog:
+    effective_payload = (
+        payload.model_copy(update={"correlation_id": x_correlation_id})
+        if (payload.correlation_id is None and x_correlation_id)
+        else payload
+    )
+
+    try:
+        audit_log = await engine.validate(effective_payload)
+    except ValidatorDomainError:
+        raise
+    except TimeoutError as exc:
+        logger.warning("Validation timed out for request_id=%s", effective_payload.request_id)
+        raise UpstreamEvaluatorError(
+            detail="Domain evaluation timed out while checking regional outputs or sources."
+        ) from exc
+    except OSError as exc:
+        logger.exception("Audit persistence error for request_id=%s", effective_payload.request_id)
+        raise AuditPersistenceError() from exc
+    except Exception as exc:
+        logger.exception(
+            "Evaluator failure for request_id=%s", effective_payload.request_id
+        )
+        raise UpstreamEvaluatorError(
+            detail="Failed to evaluate candidate outputs across regions."
+        ) from exc
+
+    response.headers["X-Audit-Id"] = audit_log.audit_id
+    response.headers["X-Validation-Decision"] = audit_log.decision.value
+    response.headers["X-Confidence-Score"] = str(audit_log.confidence_score)
+    return audit_log
+
+5. ตัวอย่างการผูกกับ FastAPI App (app.py)
+# src/agent_validator/app.py
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from .api.exceptions import register_exception_handlers
+from .api.router import router as validations_router
+from .engine import CrossRegionValidatorEngine
+
+
+def create_app(
+    engine: CrossRegionValidatorEngine,
+    audit_repository: object,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.validator_engine = engine
+        app.state.audit_repository = audit_repository
+        yield
+
+    app = FastAPI(
+        title="Cross-Region Validator API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    register_exception_handlers(app)
+    app.include_router(validations_router)
+    return app
+
 
