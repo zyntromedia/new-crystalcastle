@@ -11,4 +11,49 @@ Ensure responses delivered to users are consistent, culturally appropriate, lega
 - **Confidence Scoring:** Assigns confidence levels to validated responses
 - **Audit Trail:** Logs all comparisons, mismatches, and resolutions for compliance
 
-## 🔄 How It Works
+## 🔄🔄 How It Works
+ * Collect Regional Outputs
+   * Receives candidate responses, context metadata (region/locale, regulatory jurisdiction, channel), and source references from regional agents.
+   * Normalizes payloads (language/script, currency, date/time, measurement units, and structured claims) so comparisons happen apples-to-apples.
+ * Run Domain & Policy Checks
+   * Factuality & Consistency: Detects contradictions in numbers, eligibility rules, terms, or core conclusions across regional outputs.
+   * Localization & Formatting: Verifies target language register, terminology, currency symbols, date/time formats, and metric/imperial units.
+   * Regulatory & Cultural Alignment: Screens against region-specific compliance rules, disclaimers, restricted claims, and cultural sensitivities.
+ * Score & Classify Discrepancies
+   * Categorizes mismatches by severity (e.g., Informational/Formatting vs. Factual/Compliance Blocker).
+   * Computes a Confidence Score reflecting cross-region agreement, grounding strength against authoritative sources, and rule-check pass rate.
+ * Resolve Conflicts or Route Escalations
+   * Auto-Pass / Localized Variant: Approves outputs when differences are valid regional adaptations (e.g., local currency or statutory wording) and confidence meets the threshold.
+   * Authoritative Grounding / Escalation: Queries canonical policy/knowledge sources or routes high-severity/low-confidence conflicts to a human reviewer queue before final delivery.
+ * Emit Decision & Record Audit Trail
+   * Returns the validated response (or holds/revises it per policy) along with confidence metadata and reason codes.
+   * Writes an immutable audit record containing input region tags, diff summary, rule results, resolution path, reviewer/source IDs, and timestamps.
+⚙️ Example Decision & Audit Payload
+{
+  "validation_id": "val_20261219_001",
+  "regions_compared": ["th-TH", "sg-SG"],
+  "status": "ESCALATED_FOR_REVIEW",
+  "confidence_score": 0.64,
+  "checks": {
+    "language_and_formatting": "PASS",
+    "factual_consistency": "MISMATCH",
+    "local_compliance": "FLAGGED"
+  },
+  "discrepancies": [
+    {
+      "field": "cooling_off_period_days",
+      "values_by_region": { "th-TH": 15, "sg-SG": 14 },
+      "severity": "HIGH",
+      "reason": "Conflicting numerical terms across regional drafts"
+    }
+  ],
+  "resolution": {
+    "action": "ROUTE_TO_HUMAN_COMPLIANCE",
+    "authoritative_sources_checked": ["regional_policy_kb_v4"]
+  }
+}
+
+🎯 Guardrails & Operational Boundaries
+ * Fail-Safe Default: Block or escalate unverified compliance/factual conflicts rather than silently guessing when confidence is low.
+ * Preserves Intentional Localization: Distinguishes genuine regional differences (laws, currencies, cultural idioms) from accidental hallucinations or stale copy.
+ * Traceability: Every override or manual approval is tied to an actor, justification, and timestamp for audit readiness.
