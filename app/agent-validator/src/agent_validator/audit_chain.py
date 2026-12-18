@@ -1,6 +1,6 @@
 # src/agent_validator/audit_chain.py
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .audit import compute_audit_hash
@@ -9,7 +9,7 @@ from .schemas.enums import HashAlgorithm
 
 
 def lock_key_for_chain(chain_key: str) -> int:
-    """Derive a deterministic signed 64-bit integer for pg_advisory_xact_lock."""
+    """Derive a deterministic signed 64-bit integer for PostgreSQL pg_advisory_xact_lock."""
     digest = hashlib.blake2b(chain_key.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, byteorder="big", signed=True)
 
@@ -40,34 +40,58 @@ def seal_audit_log(
 class ChainVerificationResult:
     is_valid: bool
     checked_count: int
-    errors: list[str]
+    errors: list[str] = field(default_factory=list)
 
 
-def verify_persisted_chain(records: list[dict[str, Any]]) -> ChainVerificationResult:
-    """Verify sequential ordering, previous_audit_hash linkage, and per-record digest."""
+def verify_persisted_chain(
+    records: list[dict[str, Any]],
+    *,
+    initial_previous_hash: str | None = None,
+) -> ChainVerificationResult:
+    """Verify per-record digest and previous_audit_hash linkage across persisted audit records.
+
+    Args:
+        records: Audit log dicts ordered by ascending sequence number.
+        initial_previous_hash: Expected previous_audit_hash for records[0]. Use None when
+            verifying from the start of a chain, or pass the predecessor record's record_hash
+            when verifying a sliced window starting at seq_no greater than 1.
+    """
     errors: list[str] = []
-    expected_prev: str | None = None
+    expected_prev: str | None = initial_previous_hash
 
     for idx, rec in enumerate(records):
-        integrity = rec["integrity"]
-        algo = HashAlgorithm(integrity["hash_algorithm"])
-        prev_hash = integrity["previous_audit_hash"]
-        recorded_hash = integrity["record_hash"]
+        audit_id = str(rec.get("audit_id", f"<missing_id_{idx}>"))
+        integrity = rec.get("integrity")
+        if not isinstance(integrity, dict):
+            errors.append(f"pos={idx} audit_id={audit_id}: missing integrity object")
+            continue
+
+        algo_raw = integrity.get("hash_algorithm", HashAlgorithm.SHA_256.value)
+        try:
+            algo = HashAlgorithm(algo_raw)
+        except ValueError:
+            errors.append(
+                f"pos={idx} audit_id={audit_id}: unsupported hash_algorithm={algo_raw!r}"
+            )
+            continue
+
+        prev_hash = integrity.get("previous_audit_hash")
+        recorded_hash = integrity.get("record_hash")
 
         if prev_hash != expected_prev:
             errors.append(
-                f"pos={idx} audit_id={rec['audit_id']}: previous_audit_hash={prev_hash!r} "
+                f"pos={idx} audit_id={audit_id}: previous_audit_hash={prev_hash!r} "
                 f"expected={expected_prev!r}"
             )
 
         recomputed = compute_audit_hash(rec, algorithm=algo)
         if recorded_hash != recomputed:
             errors.append(
-                f"pos={idx} audit_id={rec['audit_id']}: record_hash={recorded_hash} "
+                f"pos={idx} audit_id={audit_id}: record_hash={recorded_hash!r} "
                 f"recomputed={recomputed}"
             )
 
-        expected_prev = recorded_hash
+        expected_prev = recorded_hash if isinstance(recorded_hash, str) else None
 
     return ChainVerificationResult(
         is_valid=len(errors) == 0,
