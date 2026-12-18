@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-validator.local/v1/validator-input.schema.json",
+  "title": "CrossRegionValidatorInput",
+  "description": "Input payload for comparing and validating agent outputs across two or more regions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "request_id",
+    "submitted_at",
+    "topic",
+    "candidate_outputs"
+  ],
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "description": "Unique identifier for this validation run (e.g., UUID or trace ID)."
+    },
+    "correlation_id": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Optional parent workflow or orchestration trace ID."
+    },
+    "submitted_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 timestamp when the input bundle was submitted."
+    },
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Subject or intent being validated (e.g., policy_terms, refund_rules, product_eligibility)."
+    },
+    "user_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target_region": {
+          "type": "string",
+          "pattern": "^[a-z]{2}-[A-Z]{2}$",
+          "description": "Primary BCP-47 region/locale of the end user if applicable (e.g., th-TH, sg-SG)."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["web", "mobile", "chat", "voice", "api", "email", "other"]
+        },
+        "risk_tier": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "regulated"],
+          "default": "medium"
+        }
+      }
+    },
+    "validation_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_confidence_auto_pass": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.85
+        },
+        "strict_compliance_mode": {
+          "type": "boolean",
+          "default": true
+        },
+        "allowed_localization_drift": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["language", "currency", "date_time_format", "measurement_units", "cultural_idiom", "statutory_wording"]
+          },
+          "default": ["language", "currency", "date_time_format", "measurement_units", "cultural_idiom"]
+        }
+      }
+    },
+    "candidate_outputs": {
+      "type": "array",
+      "minItems": 2,
+      "description": "Candidate responses from at least two regions/locales for cross-region comparison.",
+      "items": {
+        "$ref": "#/$defs/RegionalCandidate"
+      }
+    },
+    "authoritative_sources": {
+      "type": "array",
+      "description": "Optional canonical policy documents, rules, or reference facts provided upfront.",
+      "items": {
+        "$ref": "#/$defs/SourceReference"
+      }
+    }
+  },
+  "$defs": {
+    "RegionalCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate_id",
+        "region",
+        "jurisdiction",
+        "language",
+        "content"
+      ],
+      "properties": {
+        "candidate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string",
+          "pattern": "^[a-z]{2}-[A-Z]{2}$",
+          "description": "BCP-47 locale/region tag (e.g., th-TH, sg-SG, en-US)."
+        },
+        "jurisdiction": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "description": "Legal or regulatory jurisdiction code (e.g., TH, SG, EU, GLOBAL)."
+        },
+        "language": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "ISO language tag of the output text (e.g., th, en, ms)."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Candidate response text generated for this region."
+        },
+        "structured_claims": {
+          "type": "array",
+          "description": "Optional pre-extracted key-value facts/parameters for deterministic comparison.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "value"],
+            "properties": {
+              "key": { "type": "string" },
+              "value": { "type": ["string", "number", "boolean", "null"] },
+              "unit": { "type": ["string", "null"] },
+              "currency": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceReference"
+          }
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "SourceReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "source_type"],
+      "properties": {
+        "source_id": { "type": "string" },
+        "source_type": {
+          "type": "string",
+          "enum": ["policy_kb", "regulation", "sop", "product_spec", "external_doc"]
+        },
+        "jurisdiction": { "type": "string" },
+        "version": { "type": "string" },
+        "uri": { "type": "string" },
+        "effective_date": { "type": "string", "format": "date" }
+      }
+    }
+  }
+}
