@@ -136,3 +136,52 @@ async def verify_audit_chain(
     response.headers["X-Audit-Chain-Valid"] = "true" if out.is_valid else "false"
     response.headers["X-Audit-Chain-Checked"] = str(out.checked_count)
     return out
+
+# src/agent_validator/api/router.py (verify_audit_chain endpoint)
+@router.get(
+    "/audit-chain/verify",
+    response_model=ChainVerificationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify audit log SHA-256 hash chain",
+    description=(
+        "Fetches persisted audit records in sequence order for a chain_key and verifies "
+        "per-record digests and previous_audit_hash linkage, including sliced ranges "
+        "starting from from_seq greater than 1."
+    ),
+    responses={
+        422: {"description": "Invalid query parameters"},
+        503: {"description": "Audit store unavailable"},
+    },
+)
+async def verify_audit_chain(
+    response: Response,
+    reader: Annotated[AuditChainReader, Depends(get_audit_chain_reader)],
+    chain_key: Annotated[str, Query(min_length=1, max_length=128)] = "global",
+    from_seq: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+) -> ChainVerificationResponse:
+    initial_previous_hash: str | None = None
+    if from_seq > 1:
+        initial_previous_hash = await reader.get_previous_hash_before_seq(
+            chain_key=chain_key,
+            from_seq=from_seq,
+        )
+
+    records = await reader.list_chain_records(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        limit=limit,
+    )
+    result = verify_persisted_chain(
+        records,
+        initial_previous_hash=initial_previous_hash,
+    )
+    out = ChainVerificationResponse.from_result(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        result=result,
+    )
+    response.headers["X-Audit-Chain-Valid"] = "true" if out.is_valid else "false"
+    response.headers["X-Audit-Chain-Checked"] = str(out.checked_count)
+    return out
+
