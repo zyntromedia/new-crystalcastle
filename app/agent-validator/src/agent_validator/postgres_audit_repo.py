@@ -98,3 +98,49 @@ class PostgresAuditRepository:
             raise AuditPersistenceError(
                 "Failed to append immutable audit record to PostgreSQL."
             ) from exc
+
+# src/agent_validator/postgres_audit_repo.py (addition)
+from typing import Any
+
+
+class AuditChainReader(Protocol):
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str = "global",
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]: ...
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        effective_chain = chain_key or self.chain_key
+        try:
+            async with self.conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT payload_json
+                    FROM validation_audit_logs
+                    WHERE chain_key = %s
+                      AND seq_no >= %s
+                    ORDER BY seq_no ASC
+                    LIMIT %s
+                    """,
+                    (effective_chain, from_seq, limit),
+                )
+                rows = await cur.fetchall()
+                records: list[dict[str, Any]] = []
+                for (payload_json,) in rows:
+                    if isinstance(payload_json, str):
+                        records.append(json.loads(payload_json))
+                    elif isinstance(payload_json, dict):
+                        records.append(payload_json)
+                return records
+        except Exception as exc:
+            raise AuditPersistenceError(
+                "Failed to load audit log records from PostgreSQL for chain verification."
+            ) from exc
