@@ -57,3 +57,523 @@ Ensure responses delivered to users are consistent, culturally appropriate, lega
  * Fail-Safe Default: Block or escalate unverified compliance/factual conflicts rather than silently guessing when confidence is low.
  * Preserves Intentional Localization: Distinguishes genuine regional differences (laws, currencies, cultural idioms) from accidental hallucinations or stale copy.
  * Traceability: Every override or manual approval is tied to an actor, justification, and timestamp for audit readiness.
+
+ * ด้านล่างคือการออกแบบ Pydantic v2 Models และ โครงสร้างโค้ด Python (agent_validator) ที่สอดคล้องกับ validator-input.schema.json และ validator-audit-log.schema.json โดยแยกชั้นข้อมูล (schemas), ชั้นตรรกะการตรวจ (checks / grounding / scoring), ชั้นบันทึก audit แบบ hash-chained (audit), และชั้นควบคุมการทำงาน (engine) ออกเป็นโมดูลที่ทดสอบง่ายและขยายต่อได้
+1. โครงสร้างโปรเจกต์ (Directory Layout)
+agent_validator/
+├── pyproject.toml
+├── src/
+│   └── agent_validator/
+│       ├── __init__.py
+│       ├── schemas/
+│       │   ├── __init__.py
+│       │   ├── enums.py          # Literal / Enum สำหรับสถานะ, domain, severity, decision
+│       │   ├── input_models.py   # ValidationInput, RegionalCandidate, SourceReference
+│       │   └── audit_models.py   # ValidationAuditLog, DomainCheckResult, DiscrepancyItem, IntegrityProof
+│       ├── normalizer.py         # แปลง claims, locale, unit/currency ให้เทียบกันได้
+│       ├── checks/
+│       │   ├── __init__.py
+│       │   ├── base.py           # Protocol / Abstract CheckRunner
+│       │   ├── consistency.py    # Factual & numerical discrepancy detection
+│       │   ├── localization.py   # Language, formatting, cultural norms checks
+│       │   └── compliance.py     # Jurisdiction rules & mandatory disclosures
+│       ├── grounding.py          # ตรวจเทียบกับ authoritative_sources และจำแนก valid localization
+│       ├── scoring.py            # คำนวณ confidence_breakdown และ confidence_score
+│       ├── audit.py              # Canonical JSON serialization, SHA-256 chain & repository port
+│       └── engine.py             # CrossRegionValidatorEngine (orchestrator + decision rules)
+└── tests/
+    ├── test_schemas.py
+    ├── test_engine.py
+    └── test_audit_hash.py
+
+2. โมเดล Pydantic v2 (schemas/enums.py, schemas/input_models.py, schemas/audit_models.py)
+ใช้ ConfigDict(extra="forbid") เพื่อบังคับ schema ให้ตรงกับ JSON Schema ที่กำหนด และใช้ model_validator สำหรับตรวจ invariant ข้ามฟิลด์ เช่น จำนวนภูมิภาคต้องไม่น้อยกว่า 2 และคะแนนรวมต้องสอดคล้องกับองค์ประกอบย่อย
+# src/agent_validator/schemas/enums.py
+from enum import StrEnum
+
+
+class Channel(StrEnum):
+    WEB = "web"
+    MOBILE = "mobile"
+    CHAT = "chat"
+    VOICE = "voice"
+    API = "api"
+    EMAIL = "email"
+    OTHER = "other"
+
+
+class RiskTier(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    REGULATED = "regulated"
+
+
+class LocalizationDriftType(StrEnum):
+    LANGUAGE = "language"
+    CURRENCY = "currency"
+    DATE_TIME_FORMAT = "date_time_format"
+    MEASUREMENT_UNITS = "measurement_units"
+    CULTURAL_IDIOM = "cultural_idiom"
+    STATUTORY_WORDING = "statutory_wording"
+
+
+class SourceType(StrEnum):
+    POLICY_KB = "policy_kb"
+    REGULATION = "regulation"
+    SOP = "sop"
+    PRODUCT_SPEC = "product_spec"
+    EXTERNAL_DOC = "external_doc"
+
+
+class ValidationDomain(StrEnum):
+    FACTUAL_CONSISTENCY = "factual_consistency"
+    LANGUAGE_CONSISTENCY = "language_consistency"
+    UNITS_AND_FORMATTING = "units_and_formatting"
+    LOCAL_LAWS_AND_COMPLIANCE = "local_laws_and_compliance"
+    CULTURAL_NORMS = "cultural_norms"
+
+
+class CheckStatus(StrEnum):
+    PASS = "PASS"
+    WARN = "WARN"
+    FAIL = "FAIL"
+    SKIPPED = "SKIPPED"
+
+
+class DiscrepancyCategory(StrEnum):
+    FACTUAL_CONTRADICTION = "factual_contradiction"
+    NUMERICAL_OR_TERM_MISMATCH = "numerical_or_term_mismatch"
+    COMPLIANCE_VIOLATION = "compliance_violation"
+    MISSING_MANDATORY_DISCLOSURE = "missing_mandatory_disclosure"
+    CULTURAL_INSENSITIVITY = "cultural_insensitivity"
+    FORMATTING_OR_UNIT_DRIFT = "formatting_or_unit_drift"
+    LANGUAGE_MISMATCH = "language_mismatch"
+
+
+class Severity(StrEnum):
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class ValidationDecision(StrEnum):
+    APPROVED = "APPROVED"
+    APPROVED_WITH_LOCALIZATION = "APPROVED_WITH_LOCALIZATION"
+    REVISED_AUTO = "REVISED_AUTO"
+    ESCALATED_FOR_REVIEW = "ESCALATED_FOR_REVIEW"
+    BLOCKED = "BLOCKED"
+
+
+class ResolutionAction(StrEnum):
+    AUTO_PASS = "AUTO_PASS"
+    LOCALIZED_PASS = "LOCALIZED_PASS"
+    GROUNDED_TO_AUTHORITATIVE_SOURCE = "GROUNDED_TO_AUTHORITATIVE_SOURCE"
+    ROUTED_TO_HUMAN_REVIEWER = "ROUTED_TO_HUMAN_REVIEWER"
+    REJECTED_AND_BLOCKED = "REJECTED_AND_BLOCKED"
+
+
+class HashAlgorithm(StrEnum):
+    SHA_256 = "SHA-256"
+    SHA_512 = "SHA-512"
+
+# src/agent_validator/schemas/input_models.py
+from datetime import date, datetime
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .enums import Channel, LocalizationDriftType, RiskTier, SourceType
+
+LocaleStr = Annotated[str, Field(pattern=r"^[a-z]{2}-[A-Z]{2}$")]
+ClaimValue = str | int | float | bool | None
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class UserContext(StrictModel):
+    target_region: LocaleStr | None = None
+    channel: Channel | None = None
+    risk_tier: RiskTier = RiskTier.MEDIUM
+
+
+class ValidationPolicy(StrictModel):
+    min_confidence_auto_pass: float = Field(default=0.85, ge=0.0, le=1.0)
+    strict_compliance_mode: bool = True
+    allowed_localization_drift: list[LocalizationDriftType] = Field(
+        default_factory=lambda: [
+            LocalizationDriftType.LANGUAGE,
+            LocalizationDriftType.CURRENCY,
+            LocalizationDriftType.DATE_TIME_FORMAT,
+            LocalizationDriftType.MEASUREMENT_UNITS,
+            LocalizationDriftType.CULTURAL_IDIOM,
+        ]
+    )
+
+
+class SourceReference(StrictModel):
+    source_id: str = Field(min_length=1)
+    source_type: SourceType
+    jurisdiction: str | None = None
+    version: str | None = None
+    uri: str | None = None
+    effective_date: date | None = None
+
+
+class StructuredClaim(StrictModel):
+    key: str = Field(min_length=1)
+    value: ClaimValue
+    unit: str | None = None
+    currency: str | None = None
+
+
+class RegionalCandidate(StrictModel):
+    candidate_id: str = Field(min_length=1)
+    agent_id: str | None = None
+    region: LocaleStr
+    jurisdiction: str = Field(min_length=2, max_length=64)
+    language: str = Field(min_length=2, max_length=16)
+    content: str = Field(min_length=1)
+    structured_claims: list[StructuredClaim] = Field(default_factory=list)
+    citations: list[SourceReference] = Field(default_factory=list)
+    generated_at: datetime | None = None
+
+
+class ValidationInput(StrictModel):
+    request_id: str = Field(min_length=8, max_length=128)
+    correlation_id: str | None = Field(default=None, max_length=128)
+    submitted_at: datetime
+    topic: str = Field(min_length=1, max_length=200)
+    user_context: UserContext = Field(default_factory=UserContext)
+    validation_policy: ValidationPolicy = Field(default_factory=ValidationPolicy)
+    candidate_outputs: list[RegionalCandidate] = Field(min_length=2)
+    authoritative_sources: list[SourceReference] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_distinct_regions(self) -> "ValidationInput":
+        regions = [c.region for c in self.candidate_outputs]
+        if len(set(regions)) < 2:
+            msg = "candidate_outputs must span at least 2 distinct regions"
+            raise ValueError(msg)
+        return self
+
+# src/agent_validator/schemas/audit_models.py
+from datetime import date, datetime
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .enums import (
+    CheckStatus,
+    DiscrepancyCategory,
+    HashAlgorithm,
+    ResolutionAction,
+    Severity,
+    ValidationDecision,
+    ValidationDomain,
+)
+from .input_models import ClaimValue, LocaleStr, StrictModel
+
+HexDigestStr = Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64,128}$")]
+
+
+class ConfidenceBreakdown(StrictModel):
+    cross_region_agreement: float = Field(ge=0.0, le=1.0)
+    source_grounding_score: float = Field(ge=0.0, le=1.0)
+    policy_rule_pass_rate: float = Field(ge=0.0, le=1.0)
+
+
+class DomainCheckResult(StrictModel):
+    domain: ValidationDomain
+    status: CheckStatus
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class DiscrepancyItem(StrictModel):
+    discrepancy_id: str = Field(min_length=1)
+    category: DiscrepancyCategory
+    severity: Severity
+    is_valid_localization: bool
+    field_or_claim: str | None = None
+    values_by_region: dict[str, ClaimValue] = Field(default_factory=dict)
+    summary: str = Field(min_length=1, max_length=1000)
+
+
+class ReviewerInfo(StrictModel):
+    actor_id: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    justification: str = Field(min_length=1)
+    reviewed_at: datetime
+
+
+class ResolutionRecord(StrictModel):
+    action_taken: ResolutionAction
+    authoritative_sources_used: list[str] = Field(default_factory=list)
+    reviewer: ReviewerInfo | None = None
+
+
+class OutputSnapshot(StrictModel):
+    selected_candidate_id: str | None = None
+    final_response_text: str | None = None
+    was_redacted_or_modified: bool = False
+
+
+class IntegrityProof(StrictModel):
+    hash_algorithm: HashAlgorithm = HashAlgorithm.SHA_256
+    record_hash: HexDigestStr
+    previous_audit_hash: HexDigestStr | None = None
+    retention_until: date | None = None
+
+
+class ValidationAuditLog(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    audit_id: str = Field(min_length=8, max_length=128)
+    request_id: str = Field(min_length=8, max_length=128)
+    recorded_at: datetime
+    validator_version: str = Field(min_length=1)
+    regions_compared: list[LocaleStr] = Field(min_length=2)
+    decision: ValidationDecision
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    confidence_breakdown: ConfidenceBreakdown | None = None
+    domain_checks: list[DomainCheckResult] = Field(min_length=1)
+    discrepancies: list[DiscrepancyItem] = Field(default_factory=list)
+    resolution: ResolutionRecord | None = None
+    output_snapshot: OutputSnapshot | None = None
+    integrity: IntegrityProof
+
+3. การคำนวณ Hash และการผูก Audit Chain (audit.py)
+เพื่อให้ record_hash ตรวจสอบซ้ำได้แบบ deterministic ควรตัดฟิลด์ integrity.record_hash ออกก่อน แล้ว serialize เป็น canonical JSON (sort_keys=True, separators=(",", ":"), mode="json") แล้วคำนวณ SHA-256
+# src/agent_validator/audit.py
+import hashlib
+import json
+from typing import Any, Protocol
+
+from .schemas.audit_models import ValidationAuditLog
+from .schemas.enums import HashAlgorithm
+
+
+def compute_audit_hash(
+    audit_payload: dict[str, Any],
+    algorithm: HashAlgorithm = HashAlgorithm.SHA_256,
+) -> str:
+    sanitized = json.loads(json.dumps(audit_payload, default=str))
+    integrity = sanitized.get("integrity")
+    if isinstance(integrity, dict):
+        integrity.pop("record_hash", None)
+
+    canonical_bytes = json.dumps(
+        sanitized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    digest = (
+        hashlib.sha256(canonical_bytes)
+        if algorithm == HashAlgorithm.SHA_256
+        else hashlib.sha512(canonical_bytes)
+    )
+    return digest.hexdigest()
+
+
+class AuditRepository(Protocol):
+    async def get_latest_hash(self) -> str | None: ...
+    async def append(self, log: ValidationAuditLog) -> None: ...
+
+4. โครงสร้าง Engine (engine.py)
+CrossRegionValidatorEngine ทำหน้าที่ประสานงานตาม 6 stages ของ state machine โดยแยกส่วน CheckRunner และ AuditRepository ผ่าน dependency injection เพื่อให้เชื่อมกับ LLM judge, deterministic rule engine หรือ PostgreSQL/object storage ได้โดยไม่ผูกมัดกับ framework ใด framework หนึ่ง
+# src/agent_validator/engine.py
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+from uuid import uuid4
+
+from .audit import AuditRepository, compute_audit_hash
+from .schemas.audit_models import (
+    ConfidenceBreakdown,
+    DiscrepancyItem,
+    DomainCheckResult,
+    IntegrityProof,
+    OutputSnapshot,
+    ResolutionRecord,
+    ValidationAuditLog,
+)
+from .schemas.enums import (
+    CheckStatus,
+    HashAlgorithm,
+    ResolutionAction,
+    RiskTier,
+    Severity,
+    ValidationDecision,
+    ValidationDomain,
+)
+from .schemas.input_models import ValidationInput
+
+
+class DomainCheckEvaluator(Protocol):
+    async def evaluate(
+        self, payload: ValidationInput
+    ) -> tuple[list[DomainCheckResult], list[DiscrepancyItem], list[str]]: ...
+
+
+@dataclass(slots=True)
+class CrossRegionValidatorEngine:
+    evaluator: DomainCheckEvaluator
+    audit_repo: AuditRepository
+    validator_version: str = "agent-validator-v1.0.0"
+
+    async def validate(self, payload: ValidationInput) -> ValidationAuditLog:
+        domain_checks, discrepancies, sources_used = await self.evaluator.evaluate(payload)
+
+        has_critical = any(
+            d.severity == Severity.CRITICAL and not d.is_valid_localization
+            for d in discrepancies
+        )
+        has_unresolved_blocker = any(
+            d.severity in {Severity.HIGH, Severity.CRITICAL} and not d.is_valid_localization
+            for d in discrepancies
+        )
+        has_localized_diff = any(d.is_valid_localization for d in discrepancies)
+
+        breakdown = self._compute_breakdown(domain_checks, discrepancies)
+        confidence_score = round(
+            0.40 * breakdown.cross_region_agreement
+            + 0.30 * breakdown.source_grounding_score
+            + 0.30 * breakdown.policy_rule_pass_rate,
+            4,
+        )
+
+        decision, action = self._decide(
+            payload=payload,
+            confidence_score=confidence_score,
+            has_critical=has_critical,
+            has_unresolved_blocker=has_unresolved_blocker,
+            has_localized_diff=has_localized_diff,
+        )
+
+        selected = self._select_candidate(payload)
+        now = datetime.now(UTC)
+        prev_hash = await self.audit_repo.get_latest_hash()
+
+        draft_dict = {
+            "audit_id": f"aud_{uuid4().hex[:16]}",
+            "request_id": payload.request_id,
+            "recorded_at": now.isoformat(),
+            "validator_version": self.validator_version,
+            "regions_compared": [c.region for c in payload.candidate_outputs],
+            "decision": decision.value,
+            "confidence_score": confidence_score,
+            "confidence_breakdown": breakdown.model_dump(),
+            "domain_checks": [dc.model_dump() for dc in domain_checks],
+            "discrepancies": [item.model_dump() for item in discrepancies],
+            "resolution": {
+                "action_taken": action.value,
+                "authoritative_sources_used": sources_used,
+                "reviewer": None,
+            },
+            "output_snapshot": {
+                "selected_candidate_id": None if decision == ValidationDecision.BLOCKED else selected.candidate_id,
+                "final_response_text": None if decision == ValidationDecision.BLOCKED else selected.content,
+                "was_redacted_or_modified": False,
+            },
+            "integrity": {
+                "hash_algorithm": HashAlgorithm.SHA_256.value,
+                "record_hash": "0" * 64,
+                "previous_audit_hash": prev_hash,
+                "retention_until": None,
+            },
+        }
+        draft_dict["integrity"]["record_hash"] = compute_audit_hash(draft_dict)
+
+        audit_log = ValidationAuditLog(
+            audit_id=draft_dict["audit_id"],
+            request_id=payload.request_id,
+            recorded_at=now,
+            validator_version=self.validator_version,
+            regions_compared=[c.region for c in payload.candidate_outputs],
+            decision=decision,
+            confidence_score=confidence_score,
+            confidence_breakdown=breakdown,
+            domain_checks=domain_checks,
+            discrepancies=discrepancies,
+            resolution=ResolutionRecord(
+                action_taken=action,
+                authoritative_sources_used=sources_used,
+            ),
+            output_snapshot=OutputSnapshot(
+                selected_candidate_id=draft_dict["output_snapshot"]["selected_candidate_id"],
+                final_response_text=draft_dict["output_snapshot"]["final_response_text"],
+                was_redacted_or_modified=False,
+            ),
+            integrity=IntegrityProof(
+                hash_algorithm=HashAlgorithm.SHA_256,
+                record_hash=draft_dict["integrity"]["record_hash"],
+                previous_audit_hash=prev_hash,
+            ),
+        )
+        await self.audit_repo.append(audit_log)
+        return audit_log
+
+    @staticmethod
+    def _compute_breakdown(
+        domain_checks: list[DomainCheckResult],
+        discrepancies: list[DiscrepancyItem],
+    ) -> ConfidenceBreakdown:
+        total = max(len(domain_checks), 1)
+        passed = sum(1 for c in domain_checks if c.status == CheckStatus.PASS)
+        policy_pass_rate = round(passed / total, 4)
+
+        unlocalized_issues = [d for d in discrepancies if not d.is_valid_localization]
+        agreement = max(0.0, round(1.0 - 0.25 * len(unlocalized_issues), 4))
+
+        factual_check = next(
+            (c for c in domain_checks if c.domain == ValidationDomain.FACTUAL_CONSISTENCY),
+            None,
+        )
+        grounding = factual_check.score if (factual_check and factual_check.score is not None) else policy_pass_rate
+        return ConfidenceBreakdown(
+            cross_region_agreement=agreement,
+            source_grounding_score=round(grounding, 4),
+            policy_rule_pass_rate=policy_pass_rate,
+        )
+
+    @staticmethod
+    def _decide(
+        payload: ValidationInput,
+        confidence_score: float,
+        has_critical: bool,
+        has_unresolved_blocker: bool,
+        has_localized_diff: bool,
+    ) -> tuple[ValidationDecision, ResolutionAction]:
+        if has_critical and payload.validation_policy.strict_compliance_mode:
+            return ValidationDecision.BLOCKED, ResolutionAction.REJECTED_AND_BLOCKED
+
+        high_risk = payload.user_context.risk_tier in {RiskTier.HIGH, RiskTier.REGULATED}
+        if has_unresolved_blocker or (
+            confidence_score < payload.validation_policy.min_confidence_auto_pass and high_risk
+        ):
+            return ValidationDecision.ESCALATED_FOR_REVIEW, ResolutionAction.ROUTED_TO_HUMAN_REVIEWER
+
+        if confidence_score < payload.validation_policy.min_confidence_auto_pass:
+            return ValidationDecision.ESCALATED_FOR_REVIEW, ResolutionAction.ROUTED_TO_HUMAN_REVIEWER
+
+        if has_localized_diff:
+            return ValidationDecision.APPROVED_WITH_LOCALIZATION, ResolutionAction.LOCALIZED_PASS
+
+        return ValidationDecision.APPROVED, ResolutionAction.AUTO_PASS
+
+    @staticmethod
+    def _select_candidate(payload: ValidationInput):
+        target = payload.user_context.target_region
+        if target:
+            for candidate in payload.candidate_outputs:
+                if candidate.region == target:
+                    return candidate
+        return payload.candidate_outputs[0]
+
+
