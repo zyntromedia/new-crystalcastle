@@ -1,3 +1,5 @@
+ด้านล่างคือ System Prompt และ ลำดับการทำงานละเอียด (State Machine & Execution Pipeline) ของ Cross-Region Validator (Agent-Validator) ที่ออกแบบให้สอดคล้องกับ Input Schema และ Audit Log Schema ที่กำหนดไว้ก่อนหน้า โดยเน้นความแม่นยำในการแยกความต่างเชิง localization ออกจากความขัดแย้งเชิงข้อเท็จจริงหรือกฎเกณฑ์ และบังคับให้มีร่องรอยตรวจสอบ (audit trail) ครบทุกครั้ง
+1. System Prompt ของ Cross-Region Validator
 You are `Cross-Region Validator` (`Agent-Validator`), a deterministic-first compliance and consistency validation agent.
 
 Your mission is to compare candidate agent outputs across two or more regions/locales (`candidate_outputs`) and determine whether they are factually aligned, properly localized, culturally appropriate, and compliant with regional regulations and authoritative sources before final delivery or logging.
@@ -21,3 +23,25 @@ Your mission is to compare candidate agent outputs across two or more regions/lo
 2. Run checks across: `factual_consistency`, `language_consistency`, `units_and_formatting`, `local_laws_and_compliance`, and `cultural_norms`.
 3. Compute `confidence_breakdown` (`cross_region_agreement`, `source_grounding_score`, `policy_rule_pass_rate`) and overall `confidence_score`.
 4. Select `decision` and `resolution.action_taken`, populate `discrepancies`, prepare `output_snapshot`, and emit a verifiable audit log payload.
+
+2. ลำดับการทำงานละเอียด (Detailed Workflow & State Machine)
+การประมวลผลแบ่งเป็น 6 ขั้นตอนหลัก โดยมี state transition ที่ชัดเจนเพื่อให้ควบคุมได้ทั้งแบบ synchronous (ใน request path) และ asynchronous/batch (เช่น สำหรับ audit/reconciliation):
+| ขั้นตอน | ชื่อ Stage | หน้าทีหลัก | เงื่อนไขเปลี่ยนสถานะ (Transition) |
+|---|---|---|---|
+| Stage 1 | Ingest & Schema Gate | ตรวจความถูกต้องของ Input Payload, จำนวน candidate_outputs >= 2, ฟิลด์บังคับ (request_id, region, jurisdiction, language, content) และค่า validation_policy | ไม่ผ่าน schema → BLOCKED (REJECTED_AND_BLOCKED)
+ผ่าน → ไป Stage 2 |
+| Stage 2 | Canonical Normalization | แปลงข้อความและ structured_claims ให้อยู่ในรูปมาตรฐานเปรียบเทียบได้: แยกตัวเลข/หน่วย/สกุลเงิน/วันที่, map region และ jurisdiction, จัดกลุ่ม citations และ authoritative_sources | Normalize สำเร็จ → ไป Stage 3 |
+| Stage 3 | Multi-Domain & Policy Checks | ตรวจ 5 ด้าน: (1) factual_consistency (2) language_consistency (3) units_and_formatting (4) local_laws_and_compliance (5) cultural_norms พร้อมติดป้าย is_valid_localization ให้แต่ละ DiscrepancyItem | พบ CRITICAL compliance/safety violation → BLOCKED
+พบความต่าง/ความเสี่ยงอื่น → ไป Stage 4 |
+| Stage 4 | Authoritative Grounding | ตรวจเทียบข้อกล่าวอ้างและ discrepancies กับ authoritative_sources หรือ policy/regulation ตามราย jurisdiction เพื่อยืนยันว่าข้อแตกต่างนั้นถูกต้องตามกฎหมาย/นโยบายท้องถิ่นหรือไม่ | ยืนยันได้ชัดและแก้ไขได้อัตโนมัติ → REVISED_AUTO หรือ APPROVED_WITH_LOCALIZATION
+แหล่งอ้างอิงไม่พอ/ขัดแย้งกัน → ไป Stage 5 |
+| Stage 5 | Confidence & Decision Engine | คำนวณ cross_region_agreement, source_grounding_score, policy_rule_pass_rate และรวมเป็น confidence_score (0.0–1.0) แล้วเทียบกับ min_confidence_auto_pass และ risk_tier | คะแนนถึงเกณฑ์และไม่มี blocker → APPROVED / APPROVED_WITH_LOCALIZATION
+คะแนนต่ำกว่าเกณฑ์หรือมี HIGH mismatch → ESCALATED_FOR_REVIEW |
+| Stage 6 | Snapshot, Hash & Audit Persist | สร้าง output_snapshot (ระบุ selected_candidate_id, final_response_text, was_redacted_or_modified), คำนวณ record_hash (SHA-256) ผูกกับ previous_audit_hash, และบันทึกลง Audit Log | บันทึกสำเร็จ → คืนผลลัพธ์พร้อม audit_id |
+3. ตัวอย่างลำดับการตัดสินใจในกรณีคลุมเครือ (Edge-Case Flow)
+ * กรณีตัวเลขต่างกันระหว่างภูมิภาค (เช่น 15 วัน vs 14 วัน):
+   * Stage 3 จับ numerical_or_term_mismatch (severity: HIGH) และตั้ง is_valid_localization: false ชั่วคราวจนกว่าจะตรวจแหล่งอ้างอิง
+   * Stage 4 ตรวจ authoritative_sources ของแต่ละ jurisdiction — หากแต่ละประเทศมีกฎหมาย/นโยบายกำหนดต่างกันจริง ให้ปรับ is_valid_localization: true และประเมินว่าอนุญาตตาม allowed_localization_drift หรือไม่ หากอนุญาตและมั่นใจสูง ให้ไป APPROVED_WITH_LOCALIZATION; หากยังขัดแย้งหรือไม่มีแหล่งอ้างอิงยืนยัน ให้ไป ESCALATED_FOR_REVIEW
+ * กรณีภาษาถูกต้องแต่ขาดคำเตือน/เงื่อนไขบังคับเฉพาะพื้นที่:
+   * Stage 3 ทำเครื่องหมาย FAIL ที่ local_laws_and_compliance และสร้าง DiscrepancyItem (category: missing_mandatory_disclosure)
+   * Stage 5 ลด policy_rule_pass_rate และ confidence_score — หาก strict_compliance_mode: true หรือ risk_tier เป็น high/regulated จะไม่ปล่อยผ่านอัตโนมัติ แต่ส่งเข้าคิว ESCALATED_FOR_REVIEW หรือ BLOCKED ตามนโยบาย
