@@ -2,17 +2,44 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
+from pydantic import BaseModel, Field
 
+from ..audit_chain import ChainVerificationResult, verify_persisted_chain
 from ..engine import CrossRegionValidatorEngine
+from ..postgres_audit_repo import AuditChainReader
 from ..schemas.audit_models import ValidationAuditLog
 from ..schemas.input_models import ValidationInput
-from .dependencies import get_validator_engine
+from .dependencies import get_audit_chain_reader, get_validator_engine
 from .exceptions import AuditPersistenceError, UpstreamEvaluatorError, ValidatorDomainError
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/validations", tags=["Cross-Region Validation"])
+
+
+class ChainVerificationResponse(BaseModel):
+    chain_key: str
+    from_seq: int
+    checked_count: int
+    is_valid: bool
+    errors: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def from_result(
+        cls,
+        *,
+        chain_key: str,
+        from_seq: int,
+        result: ChainVerificationResult,
+    ) -> "ChainVerificationResponse":
+        return cls(
+            chain_key=chain_key,
+            from_seq=from_seq,
+            checked_count=result.checked_count,
+            is_valid=result.is_valid,
+            errors=result.errors,
+        )
 
 
 @router.post(
@@ -49,12 +76,16 @@ async def create_validation(
     except ValidatorDomainError:
         raise
     except TimeoutError as exc:
-        logger.warning("Validation timed out for request_id=%s", effective_payload.request_id)
+        logger.warning(
+            "Validation timed out for request_id=%s", effective_payload.request_id
+        )
         raise UpstreamEvaluatorError(
             detail="Domain evaluation timed out while checking regional outputs or sources."
         ) from exc
     except OSError as exc:
-        logger.exception("Audit persistence error for request_id=%s", effective_payload.request_id)
+        logger.exception(
+            "Audit persistence error for request_id=%s", effective_payload.request_id
+        )
         raise AuditPersistenceError() from exc
     except Exception as exc:
         logger.exception(
@@ -68,38 +99,6 @@ async def create_validation(
     response.headers["X-Validation-Decision"] = audit_log.decision.value
     response.headers["X-Confidence-Score"] = str(audit_log.confidence_score)
     return audit_log
-
-# src/agent_validator/api/router.py (addition)
-from fastapi import Query
-from pydantic import BaseModel, Field
-
-from ..audit_chain import ChainVerificationResult
-from ..postgres_audit_repo import AuditChainReader
-from .dependencies import get_audit_chain_reader
-
-
-class ChainVerificationResponse(BaseModel):
-    chain_key: str
-    from_seq: int
-    checked_count: int
-    is_valid: bool
-    errors: list[str] = Field(default_factory=list)
-
-    @classmethod
-    def from_result(
-        cls,
-        *,
-        chain_key: str,
-        from_seq: int,
-        result: ChainVerificationResult,
-    ) -> "ChainVerificationResponse":
-        return cls(
-            chain_key=chain_key,
-            from_seq=from_seq,
-            checked_count=result.checked_count,
-            is_valid=result.is_valid,
-            errors=result.errors,
-        )
 
 
 @router.get(
@@ -123,8 +122,6 @@ async def verify_audit_chain(
     from_seq: Annotated[int, Query(ge=1)] = 1,
     limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
 ) -> ChainVerificationResponse:
-    from ..audit_chain import verify_persisted_chain
-
     records = await reader.list_chain_records(
         chain_key=chain_key,
         from_seq=from_seq,
@@ -139,4 +136,3 @@ async def verify_audit_chain(
     response.headers["X-Audit-Chain-Valid"] = "true" if out.is_valid else "false"
     response.headers["X-Audit-Chain-Checked"] = str(out.checked_count)
     return out
-
