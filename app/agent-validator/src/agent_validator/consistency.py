@@ -160,3 +160,53 @@ class DeterministicConsistencyChecker:
             return Severity.HIGH
         return Severity.MEDIUM
 .
+# src/agent_validator/consistency.py (key comparison block)
+            dimensions = {c.dimension for c in claims if c.dimension is not None}
+            if len(dimensions) > 1:
+                key_has_issue = True
+                discrepancies.append(
+                    DiscrepancyItem(
+                        discrepancy_id=f"disc_{uuid4().hex[:12]}",
+                        category=DiscrepancyCategory.FACTUAL_CONTRADICTION,
+                        severity=self._severity_for_mismatch(
+                            risk_tier=risk_tier,
+                            strict_mode=strict_mode,
+                            has_numeric=True,
+                        ),
+                        is_valid_localization=False,
+                        field_or_claim=key,
+                        values_by_region={c.region: _format_region_display(c) for c in claims},
+                        summary=(
+                            f"Incompatible measurement dimensions across regions for claim '{key}': "
+                            f"{sorted(dimensions)}."
+                        ),
+                    )
+                )
+            else:
+                distinct_values = {c.canonical_value for c in claims}
+                if len(distinct_values) > 1:
+                    key_has_issue = True
+                    has_numeric = any(_is_numeric(c.canonical_value) for c in claims)
+                    category = (
+                        DiscrepancyCategory.NUMERICAL_OR_TERM_MISMATCH
+                        if has_numeric
+                        else DiscrepancyCategory.FACTUAL_CONTRADICTION
+                    )
+                    severity = self._severity_for_mismatch(
+                        risk_tier=risk_tier,
+                        strict_mode=strict_mode,
+                        has_numeric=has_numeric,
+                    )
+                    discrepancies.append(
+                        DiscrepancyItem(
+                            discrepancy_id=f"disc_{uuid4().hex[:12]}",
+                            category=category,
+                            severity=severity,
+                            is_valid_localization=False,
+                            field_or_claim=key,
+                            values_by_region={c.region: _format_region_display(c) for c in claims},
+                            summary=(
+                                f"Conflicting values across regions for structured claim '{key}'."
+                            ),
+                        )
+                    )
