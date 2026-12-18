@@ -69,40 +69,11 @@ class CrossRegionValidatorEngine:
 
         selected = self._select_candidate(payload)
         now = datetime.now(UTC)
-        prev_hash = await self.audit_repo.get_latest_hash()
+        selected_id = None if decision == ValidationDecision.BLOCKED else selected.candidate_id
+        final_text = None if decision == ValidationDecision.BLOCKED else selected.content
 
-        draft_dict = {
-            "audit_id": f"aud_{uuid4().hex[:16]}",
-            "request_id": payload.request_id,
-            "recorded_at": now.isoformat(),
-            "validator_version": self.validator_version,
-            "regions_compared": [c.region for c in payload.candidate_outputs],
-            "decision": decision.value,
-            "confidence_score": confidence_score,
-            "confidence_breakdown": breakdown.model_dump(),
-            "domain_checks": [dc.model_dump() for dc in domain_checks],
-            "discrepancies": [item.model_dump() for item in discrepancies],
-            "resolution": {
-                "action_taken": action.value,
-                "authoritative_sources_used": sources_used,
-                "reviewer": None,
-            },
-            "output_snapshot": {
-                "selected_candidate_id": None if decision == ValidationDecision.BLOCKED else selected.candidate_id,
-                "final_response_text": None if decision == ValidationDecision.BLOCKED else selected.content,
-                "was_redacted_or_modified": False,
-            },
-            "integrity": {
-                "hash_algorithm": HashAlgorithm.SHA_256.value,
-                "record_hash": "0" * 64,
-                "previous_audit_hash": prev_hash,
-                "retention_until": None,
-            },
-        }
-        draft_dict["integrity"]["record_hash"] = compute_audit_hash(draft_dict)
-
-        audit_log = ValidationAuditLog(
-            audit_id=draft_dict["audit_id"],
+        draft_log = ValidationAuditLog(
+            audit_id=f"aud_{uuid4().hex[:16]}",
             request_id=payload.request_id,
             recorded_at=now,
             validator_version=self.validator_version,
@@ -117,18 +88,32 @@ class CrossRegionValidatorEngine:
                 authoritative_sources_used=sources_used,
             ),
             output_snapshot=OutputSnapshot(
-                selected_candidate_id=draft_dict["output_snapshot"]["selected_candidate_id"],
-                final_response_text=draft_dict["output_snapshot"]["final_response_text"],
+                selected_candidate_id=selected_id,
+                final_response_text=final_text,
                 was_redacted_or_modified=False,
             ),
             integrity=IntegrityProof(
                 hash_algorithm=HashAlgorithm.SHA_256,
-                record_hash=draft_dict["integrity"]["record_hash"],
-                previous_audit_hash=prev_hash,
+                record_hash="0" * 64,
+                previous_audit_hash=None,
             ),
         )
-        await self.audit_repo.append(audit_log)
-        return audit_log
+
+        initial_hash = compute_audit_hash(
+            draft_log.model_dump(mode="json"),
+            algorithm=HashAlgorithm.SHA_256,
+        )
+        draft_log = draft_log.model_copy(
+            update={
+                "integrity": draft_log.integrity.model_copy(
+                    update={"record_hash": initial_hash}
+                )
+            }
+        )
+
+        # Repository seals previous_audit_hash + recomputes record_hash inside transaction lock
+        sealed_log = await self.audit_repo.append(draft_log)
+        return sealed_log
 
     @staticmethod
     def _compute_breakdown(
@@ -146,7 +131,11 @@ class CrossRegionValidatorEngine:
             (c for c in domain_checks if c.domain == ValidationDomain.FACTUAL_CONSISTENCY),
             None,
         )
-        grounding = factual_check.score if (factual_check and factual_check.score is not None) else policy_pass_rate
+        grounding = (
+            factual_check.score
+            if (factual_check and factual_check.score is not None)
+            else policy_pass_rate
+        )
         return ConfidenceBreakdown(
             cross_region_agreement=agreement,
             source_grounding_score=round(grounding, 4),
