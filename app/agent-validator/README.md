@@ -836,3 +836,246 @@ def create_app(
     return app
 
 
+การบันทึก ValidationAuditLog ลง PostgreSQL แบบ append-only และผูก previous_audit_hash แบบ race-free ต้องแก้ปัญหาหลัก 2 เรื่องพร้อมกัน:
+ * ป้องกันการเขียนทับหรือลบ/แก้ย้อนหลัง (Append-Only Enforcement): ใช้ SQL triggers (BEFORE UPDATE OR DELETE) ที่ raise exception ทันที หากมีคำสั่งแก้ไขหรือลบแถวในตาราง audit log รวมถึงจำกัดสิทธิ์ DB role ให้มีเพียง SELECT และ INSERT
+ * ป้องกัน Race Condition ของ previous_audit_hash เมื่อมี concurrent workers: หาก 2 worker อ่าน latest_hash พร้อมกันแล้วเขียนต่อ จะเกิด chain fork หรือ duplicate previous_audit_hash ทางแก้ที่สะอาดใน PostgreSQL คือใช้ transaction-scoped advisory lock (pg_advisory_xact_lock) แยกตาม chain_key (เช่น global หรือ jurisdiction/tenant) ภายใน transaction เดียวกันก่อนอ่าน previous_audit_hash, คำนวณ record_hash, และ INSERT
+1. โครงสร้างตาราง PostgreSQL และ Append-Only Trigger (schema.sql / Alembic Migration)
+การผูก record_hash ไว้กับ previous_audit_hash (และสามารถทำ UNIQUE (chain_key, previous_audit_hash) สำหรับ non-null hash ได้ด้วย partial unique index) ช่วยยืนยันลำดับใน chain ได้อีกชั้น
+CREATE TABLE IF NOT EXISTS validation_audit_logs (
+    audit_id            VARCHAR(128) PRIMARY KEY,
+    request_id          VARCHAR(128) NOT NULL,
+    chain_key           VARCHAR(128) NOT NULL DEFAULT 'global',
+    seq_no              BIGINT NOT NULL,
+    recorded_at         TIMESTAMPTZ NOT NULL,
+    validator_version   VARCHAR(64) NOT NULL,
+    decision            VARCHAR(64) NOT NULL,
+    confidence_score    NUMERIC(6, 4) NOT NULL,
+    hash_algorithm      VARCHAR(16) NOT NULL,
+    record_hash         VARCHAR(128) NOT NULL UNIQUE,
+    previous_audit_hash VARCHAR(128) NULL,
+    payload_json        JSONB NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_audit_chain_seq UNIQUE (chain_key, seq_no)
+);
+
+-- Prevent duplicate chaining from the same predecessor within a chain_key
+CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_chain_prev_hash
+    ON validation_audit_logs (chain_key, previous_audit_hash)
+    WHERE previous_audit_hash IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_audit_request_id
+    ON validation_audit_logs (request_id);
+
+CREATE INDEX IF NOT EXISTS idx_audit_chain_seq
+    ON validation_audit_logs (chain_key, seq_no DESC);
+
+-- Append-only enforcement: forbid UPDATE and DELETE on audit records
+CREATE OR REPLACE FUNCTION prevent_audit_log_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'validation_audit_logs is append-only; % is prohibited on audit_id=%',
+        TG_OP, COALESCE(OLD.audit_id, NEW.audit_id)
+        USING ERRCODE = '55000';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_prevent_audit_update_delete ON validation_audit_logs;
+
+CREATE TRIGGER trg_prevent_audit_update_delete
+BEFORE UPDATE OR DELETE ON validation_audit_logs
+FOR EACH ROW
+EXECUTE FUNCTION prevent_audit_log_mutation();
+
+2. การคำนวณ Hash ที่ผูก previous_audit_hash อย่างชัดเจน
+ตรวจสอบให้แน่ใจว่าค่า previous_audit_hash ที่ใส่ลงใน payload_json และคอลัมน์ previous_audit_hash เป็นค่าเดียวกันก่อนเรียก compute_audit_hash() เพื่อไม่ให้เกิด mismatch ระหว่าง payload_json กับ record_hash
+# src/agent_validator/audit_chain.py
+import hashlib
+from dataclasses import dataclass
+from typing import Any
+
+from .audit import compute_audit_hash
+from .schemas.audit_models import IntegrityProof, ValidationAuditLog
+from .schemas.enums import HashAlgorithm
+
+
+def lock_key_for_chain(chain_key: str) -> int:
+    """Derive a deterministic signed 64-bit integer for pg_advisory_xact_lock."""
+    digest = hashlib.blake2b(chain_key.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def seal_audit_log(
+    log: ValidationAuditLog,
+    *,
+    previous_audit_hash: str | None,
+    algorithm: HashAlgorithm = HashAlgorithm.SHA_256,
+) -> ValidationAuditLog:
+    """Return a new ValidationAuditLog sealed with previous_audit_hash and recomputed record_hash."""
+    raw = log.model_dump(mode="json")
+    raw["integrity"]["hash_algorithm"] = algorithm.value
+    raw["integrity"]["previous_audit_hash"] = previous_audit_hash
+    raw["integrity"]["record_hash"] = "0" * 64
+
+    sealed_hash = compute_audit_hash(raw, algorithm=algorithm)
+    sealed_integrity = IntegrityProof(
+        hash_algorithm=algorithm,
+        record_hash=sealed_hash,
+        previous_audit_hash=previous_audit_hash,
+        retention_until=log.integrity.retention_until,
+    )
+    return log.model_copy(update={"integrity": sealed_integrity})
+
+
+@dataclass(frozen=True)
+class ChainVerificationResult:
+    is_valid: bool
+    checked_count: int
+    errors: list[str]
+
+
+def verify_persisted_chain(records: list[dict[str, Any]]) -> ChainVerificationResult:
+    """Verify sequential ordering, previous_audit_hash linkage, and per-record digest."""
+    errors: list[str] = []
+    expected_prev: str | None = None
+
+    for idx, rec in enumerate(records):
+        integrity = rec["integrity"]
+        algo = HashAlgorithm(integrity["hash_algorithm"])
+        prev_hash = integrity["previous_audit_hash"]
+        recorded_hash = integrity["record_hash"]
+
+        if prev_hash != expected_prev:
+            errors.append(
+                f"pos={idx} audit_id={rec['audit_id']}: previous_audit_hash={prev_hash!r} "
+                f"expected={expected_prev!r}"
+            )
+
+        recomputed = compute_audit_hash(rec, algorithm=algo)
+        if recorded_hash != recomputed:
+            errors.append(
+                f"pos={idx} audit_id={rec['audit_id']}: record_hash={recorded_hash} "
+                f"recomputed={recomputed}"
+            )
+
+        expected_prev = recorded_hash
+
+    return ChainVerificationResult(
+        is_valid=len(errors) == 0,
+        checked_count=len(records),
+        errors=errors,
+    )
+
+3. PostgresAuditRepository แบบ Async (psycopg / SQLAlchemy async)
+ตัวอย่างด้านล่างใช้ psycopg.AsyncConnection (หรือปรับเป็น AsyncSession ได้) โดยทำทั้งหมดใน transaction เดียว:
+ * เรียก SELECT pg_advisory_xact_lock($1) เพื่อ serialize การต่อ chain เฉพาะ chain_key นั้น
+ * อ่าน seq_no และ record_hash ล่าสุดของ chain_key
+ * Seal ValidationAuditLog ด้วย previous_audit_hash ล่าสุดและคำนวณ record_hash ใหม่
+ * INSERT แบบ append-only และ commit transaction (lock จะถูกปล่อยอัตโนมัติเมื่อ transaction จบ)
+# src/agent_validator/postgres_audit_repo.py
+import json
+from dataclasses import dataclass
+
+from psycopg import AsyncConnection
+from psycopg.errors import UniqueViolation
+
+from .api.exceptions import AuditChainConflictError, AuditPersistenceError
+from .audit_chain import lock_key_for_chain, seal_audit_log
+from .schemas.audit_models import ValidationAuditLog
+
+
+@dataclass(slots=True)
+class PostgresAuditRepository:
+    conn: AsyncConnection
+    chain_key: str = "global"
+
+    async def get_latest_hash(self) -> str | None:
+        async with self.conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT record_hash
+                FROM validation_audit_logs
+                WHERE chain_key = %s
+                ORDER BY seq_no DESC
+                LIMIT 1
+                """,
+                (self.chain_key,),
+            )
+            row = await cur.fetchone()
+            return str(row[0]) if row else None
+
+    async def append(self, log: ValidationAuditLog) -> ValidationAuditLog:
+        lock_id = lock_key_for_chain(self.chain_key)
+        try:
+            async with self.conn.transaction():
+                async with self.conn.cursor() as cur:
+                    await cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
+
+                    await cur.execute(
+                        """
+                        SELECT seq_no, record_hash
+                        FROM validation_audit_logs
+                        WHERE chain_key = %s
+                        ORDER BY seq_no DESC
+                        LIMIT 1
+                        """,
+                        (self.chain_key,),
+                    )
+                    last_row = await cur.fetchone()
+                    next_seq = (int(last_row[0]) + 1) if last_row else 1
+                    prev_hash = str(last_row[1]) if last_row else None
+
+                    sealed_log = seal_audit_log(log, previous_audit_hash=prev_hash)
+                    payload_str = json.dumps(sealed_log.model_dump(mode="json"), ensure_ascii=False)
+
+                    await cur.execute(
+                        """
+                        INSERT INTO validation_audit_logs (
+                            audit_id,
+                            request_id,
+                            chain_key,
+                            seq_no,
+                            recorded_at,
+                            validator_version,
+                            decision,
+                            confidence_score,
+                            hash_algorithm,
+                            record_hash,
+                            previous_audit_hash,
+                            payload_json
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                        """,
+                        (
+                            sealed_log.audit_id,
+                            sealed_log.request_id,
+                            self.chain_key,
+                            next_seq,
+                            sealed_log.recorded_at,
+                            sealed_log.validator_version,
+                            sealed_log.decision.value,
+                            sealed_log.confidence_score,
+                            sealed_log.integrity.hash_algorithm.value,
+                            sealed_log.integrity.record_hash,
+                            sealed_log.integrity.previous_audit_hash,
+                            payload_str,
+                        ),
+                    )
+                    return sealed_log
+        except UniqueViolation as exc:
+            raise AuditChainConflictError(
+                f"Audit chain conflict on chain_key={self.chain_key!r}"
+            ) from exc
+        except AuditChainConflictError:
+            raise
+        except Exception as exc:
+            raise AuditPersistenceError(
+                "Failed to append immutable audit record to PostgreSQL."
+            ) from exc
+
+4. ข้อควรระวังในการใช้งานจริง
+ * อย่า UPDATE แถวเดิมหลังจาก insert: หากมี ReviewerInfo เพิ่มเข้ามาภายหลัง (เช่น human compliance review อนุมัติหรือแก้ไข) ให้เขียนเป็น เหตุการณ์ใหม่ (audit_id ใหม่ที่อ้างอิง request_id หรือ supersedes_audit_id) แทนการ UPDATE แถวเดิม เพื่อรักษาความหมายของ append-only log และไม่ให้ record_hash เปลี่ยนย้อนหลัง
+ * ระวังจุดที่ CrossRegionValidatorEngine.validate() คำนวณ hash ก่อน repo.append(): หาก repo.append() เป็นผู้กำหนด previous_audit_hash ภายใต้ advisory lock ควรใช้ค่า sealed_log ที่ append() คืนกลับมาเป็นผลลัพธ์สุดท้าย เพื่อให้ record_hash และ previous_audit_hash ตรงกับที่บันทึกลง PostgreSQL 100%
+ * แยก chain_key ให้เหมาะกับ throughput: การ lock แบบ global จะ serialize ทุกคำขอในระบบเดียว หากมีปริมาณสูงข้ามหลาย tenant หรือภูมิภาค สามารถกำหนด chain_key เช่น f"{tenant_id}:{jurisdiction}" เพื่อให้แต่ละ chain ขยายตัวแยกกันได้โดยไม่แย่ง lock กันเกินจำเป็น
