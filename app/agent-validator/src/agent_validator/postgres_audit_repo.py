@@ -182,3 +182,20 @@ class PostgresAuditRepository:
             raise AuditPersistenceError(
                 "Failed to fetch predecessor audit hash from PostgreSQL."
             ) from exc
+
+# src/agent_validator/postgres_audit_repo.py (AuditChainReader protocol)
+class AuditChainReader(Protocol):
+    async def list_chain_records(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]: ...
+
+    async def get_previous_hash_before_seq(
+        self,
+        *,
+        chain_key: str | None = None,
+        from_seq: int = 1,
+    ) -> str | None: ...
