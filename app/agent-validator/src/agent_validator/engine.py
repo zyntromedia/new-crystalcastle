@@ -23,7 +23,7 @@ from .schemas.enums import (
     ValidationDecision,
     ValidationDomain,
 )
-from .schemas.input_models import ValidationInput
+from .schemas.input_models import RegionalCandidate, ValidationInput
 
 
 class DomainCheckEvaluator(Protocol):
@@ -69,8 +69,7 @@ class CrossRegionValidatorEngine:
 
         selected = self._select_candidate(payload)
         now = datetime.now(UTC)
-        selected_id = None if decision == ValidationDecision.BLOCKED else selected.candidate_id
-        final_text = None if decision == ValidationDecision.BLOCKED else selected.content
+        is_blocked = decision == ValidationDecision.BLOCKED
 
         draft_log = ValidationAuditLog(
             audit_id=f"aud_{uuid4().hex[:16]}",
@@ -88,8 +87,8 @@ class CrossRegionValidatorEngine:
                 authoritative_sources_used=sources_used,
             ),
             output_snapshot=OutputSnapshot(
-                selected_candidate_id=selected_id,
-                final_response_text=final_text,
+                selected_candidate_id=None if is_blocked else selected.candidate_id,
+                final_response_text=None if is_blocked else selected.content,
                 was_redacted_or_modified=False,
             ),
             integrity=IntegrityProof(
@@ -168,7 +167,7 @@ class CrossRegionValidatorEngine:
         return ValidationDecision.APPROVED, ResolutionAction.AUTO_PASS
 
     @staticmethod
-    def _select_candidate(payload: ValidationInput):
+    def _select_candidate(payload: ValidationInput) -> RegionalCandidate:
         target = payload.user_context.target_region
         if target:
             for candidate in payload.candidate_outputs:
