@@ -68,3 +68,75 @@ async def create_validation(
     response.headers["X-Validation-Decision"] = audit_log.decision.value
     response.headers["X-Confidence-Score"] = str(audit_log.confidence_score)
     return audit_log
+
+# src/agent_validator/api/router.py (addition)
+from fastapi import Query
+from pydantic import BaseModel, Field
+
+from ..audit_chain import ChainVerificationResult
+from ..postgres_audit_repo import AuditChainReader
+from .dependencies import get_audit_chain_reader
+
+
+class ChainVerificationResponse(BaseModel):
+    chain_key: str
+    from_seq: int
+    checked_count: int
+    is_valid: bool
+    errors: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def from_result(
+        cls,
+        *,
+        chain_key: str,
+        from_seq: int,
+        result: ChainVerificationResult,
+    ) -> "ChainVerificationResponse":
+        return cls(
+            chain_key=chain_key,
+            from_seq=from_seq,
+            checked_count=result.checked_count,
+            is_valid=result.is_valid,
+            errors=result.errors,
+        )
+
+
+@router.get(
+    "/audit-chain/verify",
+    response_model=ChainVerificationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify audit log SHA-256 hash chain",
+    description=(
+        "Fetches persisted audit records in sequence order for a chain_key and verifies "
+        "per-record digests and previous_audit_hash linkage."
+    ),
+    responses={
+        422: {"description": "Invalid query parameters"},
+        503: {"description": "Audit store unavailable"},
+    },
+)
+async def verify_audit_chain(
+    response: Response,
+    reader: Annotated[AuditChainReader, Depends(get_audit_chain_reader)],
+    chain_key: Annotated[str, Query(min_length=1, max_length=128)] = "global",
+    from_seq: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+) -> ChainVerificationResponse:
+    from ..audit_chain import verify_persisted_chain
+
+    records = await reader.list_chain_records(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        limit=limit,
+    )
+    result = verify_persisted_chain(records)
+    out = ChainVerificationResponse.from_result(
+        chain_key=chain_key,
+        from_seq=from_seq,
+        result=result,
+    )
+    response.headers["X-Audit-Chain-Valid"] = "true" if out.is_valid else "false"
+    response.headers["X-Audit-Chain-Checked"] = str(out.checked_count)
+    return out
+
